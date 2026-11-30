@@ -4,6 +4,7 @@ from typing import Callable, Optional
 
 from fbclient.common_types import FBEvent, FBUser, _EvalResult
 from fbclient.event_types import FlagEventVariation
+from fbclient.semantic_version import SEMVER_OPERATORS, match_semantic_version
 from fbclient.utils import is_numeric, log
 from fbclient.utils.variation_splitting_algorithm import VariationSplittingAlgorithm
 
@@ -171,9 +172,18 @@ class Evaluator:
 
     def _process_condition(self, user: FBUser, condition: dict) -> bool:
         op = condition["op"]
-        # segment hasn't any operation
-        op = condition["property"] if not op else op
-        if __THAN_CLAUSE__ in str(op):
+        # Segment membership is identified by property, even when the server
+        # supplies IsOneOf/NotOneOf as the operator.
+        if condition["property"] in (
+            __IS_IN_SEGMENT_CLAUSE__,
+            __NOT_IN_SEGMENT_CLAUSE__,
+        ):
+            op = condition["property"]
+        if op in SEMVER_OPERATORS:
+            return match_semantic_version(
+                op, user.get(condition["property"]), condition["value"]
+            )
+        elif __THAN_CLAUSE__ in str(op):
             return self._than(user, condition)
         elif op == __EQ_CLAUSE__:
             return self._equals(user, condition)
