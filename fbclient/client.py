@@ -223,7 +223,10 @@ class FBClient:
                 # A recursive call from a synchronous shutdown callback must
                 # return immediately. Unrelated callers wait until the owner
                 # has released every SDK resource.
-                if self._stop_owner == current_thread_id:
+                if (
+                    self._stop_owner == current_thread_id
+                    or threading.current_thread() is self._update_processor
+                ):
                     return
             else:
                 self._closed = True

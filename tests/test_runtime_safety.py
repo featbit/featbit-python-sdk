@@ -334,6 +334,68 @@ def test_streaming_stop_closes_idle_socket_when_peer_does_not_acknowledge(monkey
             broadcaster.stop()
 
 
+def test_off_listener_can_reenter_stop_while_external_shutdown_joins_reader(
+    monkeypatch,
+):
+    client_socket, peer_socket = socket.socketpair()
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    original_interrupt = Streaming._Streaming__interrupt_websocket
+
+    def connect(transport, _url, **_kwargs):
+        transport.sock = client_socket
+        transport.connected = True
+
+    def interrupt(streaming, wsapp):
+        result = original_interrupt(streaming, wsapp)
+        entered.set()
+        assert release.wait(2)
+        return result
+
+    monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+    monkeypatch.setattr(Streaming, "_Streaming__interrupt_websocket", interrupt)
+    client = FBClient(
+        Config(
+            FAKE_ENV_SECRET,
+            FAKE_URL,
+            "ws://fake",
+            websocket=WebSocketConfig(timeout=0.1),
+            event_processor_imp=NullEventProcessor,
+        ),
+        start_wait=0,
+    )
+    states = []
+
+    def listener(state):
+        states.append(state.state_type)
+        if state.state_type == StateType.OFF:
+            client.stop()
+
+    client.update_status_provider.add_listener(listener)
+    stopper = threading.Thread(target=lambda: (client.stop(), done.set()), daemon=True)
+    try:
+        peer_socket.sendall(
+            websocket.ABNF.create_frame(
+                '{"messageType":"data-sync","data":{"eventType":"full","featureFlags":[],"segments":[]}}',
+                websocket.ABNF.OPCODE_TEXT,
+            ).format()
+        )
+        assert client.update_status_provider.wait_for_OKState(timeout=2)
+        stopper.start()
+        assert entered.wait(2)
+        sleep(0.2)
+        release.set()
+        assert done.wait(0.8), "reader and stop owner blocked each other"
+        assert not client._update_processor.is_alive()
+        assert states == [StateType.OK, StateType.OFF]
+    finally:
+        release.set()
+        stopper.join(3)
+        peer_socket.close()
+        client_socket.close()
+
+
 @pytest.mark.parametrize("stop_from_listener", [True, False], ids=["self", "external"])
 def test_streaming_stop_closes_socket_before_blocked_listener_returns(
     monkeypatch, stop_from_listener
