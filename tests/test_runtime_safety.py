@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import sleep
+from unittest.mock import Mock
 
 import pytest
 import websocket
@@ -330,6 +331,78 @@ def test_streaming_stop_closes_idle_socket_when_peer_does_not_acknowledge(monkey
                 streaming.stop()
             else:
                 stopper.join(5.0)
+            broadcaster.stop()
+
+
+@pytest.mark.parametrize("stop_from_listener", [True, False], ids=["self", "external"])
+def test_streaming_stop_closes_socket_before_blocked_listener_returns(
+    monkeypatch, stop_from_listener
+):
+    listener_entered = threading.Event()
+    release_listener = threading.Event()
+    stopped = threading.Event()
+    client_socket, peer_socket = socket.socketpair()
+    with client_socket, peer_socket:
+
+        def connect(transport, _url, **_kwargs):
+            transport.sock = client_socket
+            transport.connected = True
+
+        monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+        broadcaster = NoticeBroadcater()
+        storage = InMemoryDataStorage()
+        reads = Mock(wraps=storage.get_all)
+        monkeypatch.setattr(storage, "get_all", reads)
+        status = DataUpdateStatusProviderImpl(storage)
+        streaming = Streaming(
+            Config(
+                FAKE_ENV_SECRET,
+                FAKE_URL,
+                "ws://fake",
+                websocket=WebSocketConfig(timeout=0.1),
+            ),
+            broadcaster,
+            status,
+            threading.Event(),
+        )
+
+        def stop():
+            streaming.stop()
+            stopped.set()
+
+        def on_status_change(state):
+            if state.state_type == StateType.OK:
+                listener_entered.set()
+                if stop_from_listener:
+                    stop()
+                release_listener.wait(8.0)
+
+        status.add_listener(on_status_change)
+        stopper = threading.Thread(target=stop, daemon=True)
+        streaming.start()
+        try:
+            data_sync = websocket.ABNF.create_frame(
+                '{"messageType":"data-sync","data":'
+                '{"eventType":"full","featureFlags":[],"segments":[]}}',
+                websocket.ABNF.OPCODE_TEXT,
+            )
+            data_sync.mask_value = 0
+            peer_socket.sendall(data_sync.format())
+            assert listener_entered.wait(2.0)
+            if not stop_from_listener:
+                stopper.start()
+            assert stopped.wait(3.0), "stop waited on the blocked status listener"
+            assert client_socket.fileno() == -1
+        finally:
+            release_listener.set()
+            peer_socket.close()
+            if stopper.ident is not None:
+                stopper.join(3.0)
+            if not stopped.is_set():
+                streaming.stop()
+            streaming.join(2.0)
+            assert not streaming.is_alive()
+            reads.assert_not_called()
             broadcaster.stop()
 
 

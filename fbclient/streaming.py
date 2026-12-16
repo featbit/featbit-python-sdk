@@ -1,4 +1,5 @@
 import json
+from socket import socket
 from threading import Event, Lock, Thread, current_thread
 from typing import Optional, Tuple
 
@@ -244,7 +245,7 @@ class Streaming(Thread, UpdateProcessor):
                 if self.__force_close and self.__wsapp is not None:
                     sock = self.__wsapp.sock
                     if sock is not None:
-                        sock.shutdown()
+                        self.__close_websocket(sock)
                 # clear the last connection state
                 self.__wsapp = None
                 self.__self_closed = _SelfClosed()
@@ -373,6 +374,8 @@ class Streaming(Thread, UpdateProcessor):
                 # set ready when the initialization is complete.
                 self.__ready.set()
             self.__storage.update_state(State.ok_state())
+            if self.__force_close:
+                return op_ok
             # broadcast the flag change notices
             broacasting_ingnored_flag_keys = []
             broacasting()
@@ -411,16 +414,30 @@ class Streaming(Thread, UpdateProcessor):
                 all_data,
             )
 
-    def __interrupt_websocket(self, wsapp: websocket.WebSocketApp):
+    def __interrupt_websocket(self, wsapp: websocket.WebSocketApp) -> Optional[socket]:
         wsapp.keep_running = False
         sock = wsapp.sock
-        if sock is not None and sock.connected:
-            try:
-                # Wake the dispatcher before it closes the descriptor. Closing
-                # it from this thread can leave the Linux selector blocked.
-                sock.abort()
-            except Exception:
-                log.exception("FB Python SDK: could not wake the WebSocket reader")
+        if sock is None or not sock.connected:
+            return None
+        if current_thread() is self:
+            self.__close_websocket(sock)
+            return None
+        connection = sock.sock
+        try:
+            # Wake the dispatcher before it closes the descriptor. Closing
+            # it from this thread can leave the Linux selector blocked.
+            sock.abort()
+        except Exception:
+            log.exception("FB Python SDK: could not wake the WebSocket reader")
+        return connection
+
+    @staticmethod
+    def __close_websocket(sock: websocket.WebSocket):
+        try:
+            sock.shutdown()
+        except (AttributeError, OSError):
+            # Older websocket-client releases can race with socket teardown.
+            log.debug("FB Python SDK: WebSocket transport was already closed")
 
     def __publish_shutdown_state(self):
         try:
@@ -433,10 +450,9 @@ class Streaming(Thread, UpdateProcessor):
         self.__force_close = True
         self.__running = False
         self.__stop_event.set()
-        self.__publish_shutdown_state()
         wsapp = self.__wsapp
-        if wsapp is not None:
-            self.__interrupt_websocket(wsapp)
+        connection = self.__interrupt_websocket(wsapp) if wsapp is not None else None
+        self.__publish_shutdown_state()
         if self.__has_network:
             try:
                 self.__ping_task.stop()
@@ -445,6 +461,13 @@ class Streaming(Thread, UpdateProcessor):
         if current_thread() is not self and self.is_alive():
             self.join(self.__config.websocket.timeout + 1.0)
             if self.is_alive():
+                # The reader may still be running user code. Only fall back to
+                # closing after giving the interrupted dispatcher time to exit.
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except OSError:
+                        log.exception("FB Python SDK: could not close the WebSocket")
                 log.warning("FB Python SDK: streaming thread did not stop in time")
 
     @property
