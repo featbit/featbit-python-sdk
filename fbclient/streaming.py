@@ -204,6 +204,9 @@ class Streaming(Thread, UpdateProcessor):
                 if self.__force_close:
                     break
                 self.__wsapp.run_forever(
+                    # Bound the dispatcher wait where socket shutdown does not
+                    # wake select (WinSock). The SDK manages its own pings.
+                    ping_timeout=0.5,
                     sslopt=self.__config.websocket.sslopt,  # type: ignore
                     http_proxy_host=self.__config.websocket.proxy_host,
                     http_proxy_port=self.__config.websocket.proxy_port,
@@ -236,6 +239,12 @@ class Streaming(Thread, UpdateProcessor):
                     self.__stop_event.wait(self.__strategy.next_delay())
             finally:
                 self.__restore_connection_timeout()
+                # Older websocket-client versions can exit the dispatcher
+                # without closing the socket when keep_running is cleared.
+                if self.__force_close and self.__wsapp is not None:
+                    sock = self.__wsapp.sock
+                    if sock is not None:
+                        sock.shutdown()
                 # clear the last connection state
                 self.__wsapp = None
                 self.__self_closed = _SelfClosed()
@@ -403,6 +412,7 @@ class Streaming(Thread, UpdateProcessor):
             )
 
     def __interrupt_websocket(self, wsapp: websocket.WebSocketApp):
+        wsapp.keep_running = False
         sock = wsapp.sock
         if sock is not None and sock.connected:
             try:
