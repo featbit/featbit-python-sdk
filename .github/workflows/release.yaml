@@ -1,14 +1,16 @@
 name: Upload Python Package
 
 on:
-  push:
-    branches:
-      - master
-      - main
+  workflow_dispatch:
+
+concurrency:
+  group: python-package-release
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build and verify distributions
+    if: github.ref == 'refs/heads/master'
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -26,6 +28,10 @@ jobs:
         run: |
           version="$(uv version --short)"
           printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Reject existing release versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_release_version.py "${{ steps.version.outputs.value }}"
       - name: Build package
         run: uv build
       - name: Check package metadata
@@ -69,12 +75,18 @@ jobs:
         with:
           name: python-distributions
           path: dist
+      - name: Recheck release version after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_release_version.py "${{ needs.build.outputs.version }}"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           gh release create "v$VERSION" \
+            --target "$RELEASE_SHA" \
             --title "v$VERSION" \
             --notes-file release/description.md
       - name: Publish package distributions to PyPI
