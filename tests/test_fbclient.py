@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -314,7 +314,7 @@ def test_variation_unexpected_error(mock_get_method, mock_get_all_method):
 
 
 def test_variation_error_default_value():
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     with make_fb_client_offline() as client:
         assert client.initialize
         # Runtime evaluation APIs must not raise into application code merely
