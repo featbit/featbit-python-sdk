@@ -1,4 +1,5 @@
 import json
+from socket import socket
 from threading import Event, Lock, Thread, current_thread
 from typing import Optional, Tuple
 
@@ -30,8 +31,6 @@ from fbclient.utils import (
 )
 from fbclient.utils.exponential_backoff_jitter_strategy import BackoffAndJitterStrategy
 from fbclient.utils.repeatable_task import RepeatableTask
-
-WS_NORMAL_CLOSE = 1000
 
 WS_GOING_AWAY_CLOSE = 1001
 
@@ -203,7 +202,12 @@ class Streaming(Thread, UpdateProcessor):
             try:
                 self.__prepare_connection_timeout()
                 self._init_wsapp()
+                if self.__force_close:
+                    break
                 self.__wsapp.run_forever(
+                    # Bound the dispatcher wait where socket shutdown does not
+                    # wake select (WinSock). The SDK manages its own pings.
+                    ping_timeout=0.5,
                     sslopt=self.__config.websocket.sslopt,  # type: ignore
                     http_proxy_host=self.__config.websocket.proxy_host,
                     http_proxy_port=self.__config.websocket.proxy_port,
@@ -221,9 +225,10 @@ class Streaming(Thread, UpdateProcessor):
             except Exception as e:
                 log.exception("FB Python SDK: Streaming unexpected error: %s", str(e))
                 try:
-                    self.__storage.update_state(
-                        State.interrupted_state(UNKNOWN_ERROR, str(e))
-                    )
+                    if not self.__force_close:
+                        self.__storage.update_state(
+                            State.interrupted_state(UNKNOWN_ERROR, str(e))
+                        )
                 except Exception:
                     log.exception(
                         "FB Python SDK: could not publish streaming error state"
@@ -235,10 +240,18 @@ class Streaming(Thread, UpdateProcessor):
                     self.__stop_event.wait(self.__strategy.next_delay())
             finally:
                 self.__restore_connection_timeout()
+                # Older websocket-client versions can exit the dispatcher
+                # without closing the socket when keep_running is cleared.
+                if self.__force_close and self.__wsapp is not None:
+                    sock = self.__wsapp.sock
+                    if sock is not None:
+                        self.__close_websocket(sock)
                 # clear the last connection state
                 self.__wsapp = None
                 self.__self_closed = _SelfClosed()
                 self.__closed_by_error = False
+        if self.__force_close:
+            self.__publish_shutdown_state()
         log.debug("Streaming WebSocket process is over")
         if not self.__ready.is_set():
             # if an error like data format invalid occurs in the first attempt, set ready to make client not to wait
@@ -252,6 +265,8 @@ class Streaming(Thread, UpdateProcessor):
 
     def _on_close(self, wsapp, close_code, close_msg):
         self.__restore_connection_timeout()
+        if self.__force_close:
+            return
         if self.__self_closed():
             # close by client
             self.__running = self.__self_closed.is_reconn
@@ -276,6 +291,8 @@ class Streaming(Thread, UpdateProcessor):
 
     def _on_error(self, wsapp: websocket.WebSocketApp, error):
         self.__restore_connection_timeout()
+        if self.__force_close:
+            return
         is_reconn, is_close_ws, state = _handle_ws_error(error)
         log.warning("FB Python SDK: Streaming WebSocket Failure: %s" % str(error))
         if is_close_ws:
@@ -290,6 +307,10 @@ class Streaming(Thread, UpdateProcessor):
 
     def _on_open(self, wsapp: websocket.WebSocketApp):
         self.__restore_connection_timeout()
+        if self.__force_close:
+            # Stop may have arrived before the handshake reached on_open.
+            self.__interrupt_websocket(wsapp)
+            return
         self.__strategy.set_good_run()
         log.debug("Asking Data updating on WebSocket")
         version = (
@@ -348,11 +369,13 @@ class Streaming(Thread, UpdateProcessor):
             )
         else:
             op_ok = self.__storage.init(all_data, version)
-        if op_ok:
+        if op_ok and not self.__force_close:
             if not self.__ready.is_set():
                 # set ready when the initialization is complete.
                 self.__ready.set()
             self.__storage.update_state(State.ok_state())
+            if self.__force_close:
+                return op_ok
             # broadcast the flag change notices
             broacasting_ingnored_flag_keys = []
             broacasting()
@@ -391,23 +414,45 @@ class Streaming(Thread, UpdateProcessor):
                 all_data,
             )
 
+    def __interrupt_websocket(self, wsapp: websocket.WebSocketApp) -> Optional[socket]:
+        wsapp.keep_running = False
+        sock = wsapp.sock
+        if sock is None or not sock.connected:
+            return None
+        if current_thread() is self:
+            self.__close_websocket(sock)
+            return None
+        connection = sock.sock
+        try:
+            # Wake the dispatcher before it closes the descriptor. Closing
+            # it from this thread can leave the Linux selector blocked.
+            sock.abort()
+        except Exception:
+            log.exception("FB Python SDK: could not wake the WebSocket reader")
+        return connection
+
+    @staticmethod
+    def __close_websocket(sock: websocket.WebSocket):
+        try:
+            sock.shutdown()
+        except (AttributeError, OSError):
+            # Older websocket-client releases can race with socket teardown.
+            log.debug("FB Python SDK: WebSocket transport was already closed")
+
+    def __publish_shutdown_state(self):
+        try:
+            self.__storage.update_state(State.normal_off_state())
+        except Exception:
+            log.exception("FB Python SDK: could not publish streaming shutdown state")
+
     def stop(self):
         log.info("FB Python SDK: Streaming is stopping...")
         self.__force_close = True
         self.__running = False
         self.__stop_event.set()
-        try:
-            self.__storage.update_state(State.normal_off_state())
-        except Exception:
-            log.exception("FB Python SDK: could not publish streaming shutdown state")
-        try:
-            if self.__wsapp:
-                self.__self_closed = _SelfClosed(
-                    is_self_close=True, is_reconn=False, state=State.normal_off_state()
-                )
-                self.__wsapp.close(status=WS_NORMAL_CLOSE)
-        except Exception:
-            log.exception("FB Python SDK: could not close the WebSocket connection")
+        wsapp = self.__wsapp
+        connection = self.__interrupt_websocket(wsapp) if wsapp is not None else None
+        self.__publish_shutdown_state()
         if self.__has_network:
             try:
                 self.__ping_task.stop()
@@ -416,6 +461,13 @@ class Streaming(Thread, UpdateProcessor):
         if current_thread() is not self and self.is_alive():
             self.join(self.__config.websocket.timeout + 1.0)
             if self.is_alive():
+                # The reader may still be running user code. Only fall back to
+                # closing after giving the interrupted dispatcher time to exit.
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except OSError:
+                        log.exception("FB Python SDK: could not close the WebSocket")
                 log.warning("FB Python SDK: streaming thread did not stop in time")
 
     @property

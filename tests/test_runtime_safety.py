@@ -1,15 +1,18 @@
 import base64
 import queue
+import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import sleep
+from unittest.mock import Mock
 
 import pytest
+import websocket
 
 import fbclient.streaming as streaming_module
 from fbclient.client import FBClient
-from fbclient.config import Config, HTTPConfig
+from fbclient.config import Config, HTTPConfig, WebSocketConfig
 from fbclient.data_storage import InMemoryDataStorage
 from fbclient.event_processor import NullEventProcessor
 from fbclient.notice_broadcaster import NoticeBroadcater
@@ -278,31 +281,239 @@ def test_concurrent_client_stop_waits_for_cleanup():
     assert second_done.is_set()
 
 
-def test_streaming_stop_interrupts_network_wait(monkeypatch):
-    connected = threading.Event()
+def test_streaming_stop_closes_idle_socket_when_peer_does_not_acknowledge(monkeypatch):
+    client_socket, peer_socket = socket.socketpair()
+    with client_socket, peer_socket:
 
-    class FakeWebSocketApp:
-        def __init__(self, _url, **_kwargs):
-            self.closed = threading.Event()
-            self.sock = None
+        def connect(transport, _url, **_kwargs):
+            transport.sock = client_socket
+            transport.connected = True
 
-        def run_forever(self, **_kwargs):
-            connected.set()
-            self.closed.wait(10.0)
+        # Bypass the HTTP upgrade while keeping the real WebSocket reader and close path.
+        monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+        broadcaster = NoticeBroadcater()
+        status = DataUpdateStatusProviderImpl(InMemoryDataStorage())
+        streaming = Streaming(
+            Config(FAKE_ENV_SECRET, FAKE_URL, "ws://fake"),
+            broadcaster,
+            status,
+            threading.Event(),
+        )
+        observed_states = []
+        status.add_listener(lambda state: observed_states.append(state.state_type))
+        stopped = threading.Event()
 
-        def close(self, status=None):
-            self.closed.set()
+        def stop():
+            streaming.stop()
+            stopped.set()
 
-    monkeypatch.setattr("fbclient.streaming.websocket.WebSocketApp", FakeWebSocketApp)
-    config = Config(FAKE_ENV_SECRET, event_url=FAKE_URL, streaming_url=FAKE_URL)
-    broadcaster = NoticeBroadcater()
-    status = DataUpdateStatusProviderImpl(InMemoryDataStorage())
-    streaming = Streaming(config, broadcaster, status, threading.Event())
-    streaming.start()
-    assert connected.wait(1.0)
-    streaming.stop()
-    broadcaster.stop()
-    assert not streaming.is_alive()
+        stopper = threading.Thread(target=stop, daemon=True)
+        streaming.start()
+        try:
+            data_sync = websocket.ABNF.create_frame(
+                '{"messageType":"data-sync","data":'
+                '{"eventType":"full","featureFlags":[],"segments":[]}}',
+                websocket.ABNF.OPCODE_TEXT,
+            )
+            data_sync.mask_value = 0
+            peer_socket.sendall(data_sync.format())
+            assert status.wait_for_OKState(timeout=2.0)
+
+            # The peer stays open and sends no close acknowledgment.
+            stopper.start()
+            assert stopped.wait(2.0), "stop waited on the idle WebSocket peer"
+            assert not streaming.is_alive()
+            assert client_socket.fileno() == -1
+            assert observed_states == [StateType.OK, StateType.OFF]
+        finally:
+            peer_socket.close()
+            if stopper.ident is None:
+                streaming.stop()
+            else:
+                stopper.join(5.0)
+            broadcaster.stop()
+
+
+def test_off_listener_can_reenter_stop_while_external_shutdown_joins_reader(
+    monkeypatch,
+):
+    client_socket, peer_socket = socket.socketpair()
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    original_interrupt = Streaming._Streaming__interrupt_websocket
+
+    def connect(transport, _url, **_kwargs):
+        transport.sock = client_socket
+        transport.connected = True
+
+    def interrupt(streaming, wsapp):
+        result = original_interrupt(streaming, wsapp)
+        entered.set()
+        assert release.wait(2)
+        return result
+
+    monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+    monkeypatch.setattr(Streaming, "_Streaming__interrupt_websocket", interrupt)
+    client = FBClient(
+        Config(
+            FAKE_ENV_SECRET,
+            FAKE_URL,
+            "ws://fake",
+            websocket=WebSocketConfig(timeout=0.1),
+            event_processor_imp=NullEventProcessor,
+        ),
+        start_wait=0,
+    )
+    states = []
+
+    def listener(state):
+        states.append(state.state_type)
+        if state.state_type == StateType.OFF:
+            client.stop()
+
+    client.update_status_provider.add_listener(listener)
+    stopper = threading.Thread(target=lambda: (client.stop(), done.set()), daemon=True)
+    try:
+        peer_socket.sendall(
+            websocket.ABNF.create_frame(
+                '{"messageType":"data-sync","data":{"eventType":"full","featureFlags":[],"segments":[]}}',
+                websocket.ABNF.OPCODE_TEXT,
+            ).format()
+        )
+        assert client.update_status_provider.wait_for_OKState(timeout=2)
+        stopper.start()
+        assert entered.wait(2)
+        sleep(0.2)
+        release.set()
+        assert done.wait(0.8), "reader and stop owner blocked each other"
+        assert not client._update_processor.is_alive()
+        assert states == [StateType.OK, StateType.OFF]
+    finally:
+        release.set()
+        stopper.join(3)
+        peer_socket.close()
+        client_socket.close()
+
+
+@pytest.mark.parametrize("stop_from_listener", [True, False], ids=["self", "external"])
+def test_streaming_stop_closes_socket_before_blocked_listener_returns(
+    monkeypatch, stop_from_listener
+):
+    listener_entered = threading.Event()
+    release_listener = threading.Event()
+    stopped = threading.Event()
+    client_socket, peer_socket = socket.socketpair()
+    with client_socket, peer_socket:
+
+        def connect(transport, _url, **_kwargs):
+            transport.sock = client_socket
+            transport.connected = True
+
+        monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+        broadcaster = NoticeBroadcater()
+        storage = InMemoryDataStorage()
+        reads = Mock(wraps=storage.get_all)
+        monkeypatch.setattr(storage, "get_all", reads)
+        status = DataUpdateStatusProviderImpl(storage)
+        streaming = Streaming(
+            Config(
+                FAKE_ENV_SECRET,
+                FAKE_URL,
+                "ws://fake",
+                websocket=WebSocketConfig(timeout=0.1),
+            ),
+            broadcaster,
+            status,
+            threading.Event(),
+        )
+
+        def stop():
+            streaming.stop()
+            stopped.set()
+
+        def on_status_change(state):
+            if state.state_type == StateType.OK:
+                listener_entered.set()
+                if stop_from_listener:
+                    stop()
+                release_listener.wait(8.0)
+
+        status.add_listener(on_status_change)
+        stopper = threading.Thread(target=stop, daemon=True)
+        streaming.start()
+        try:
+            data_sync = websocket.ABNF.create_frame(
+                '{"messageType":"data-sync","data":'
+                '{"eventType":"full","featureFlags":[],"segments":[]}}',
+                websocket.ABNF.OPCODE_TEXT,
+            )
+            data_sync.mask_value = 0
+            peer_socket.sendall(data_sync.format())
+            assert listener_entered.wait(2.0)
+            if not stop_from_listener:
+                stopper.start()
+            assert stopped.wait(3.0), "stop waited on the blocked status listener"
+            assert client_socket.fileno() == -1
+        finally:
+            release_listener.set()
+            peer_socket.close()
+            if stopper.ident is not None:
+                stopper.join(3.0)
+            if not stopped.is_set():
+                streaming.stop()
+            streaming.join(2.0)
+            assert not streaming.is_alive()
+            reads.assert_not_called()
+            broadcaster.stop()
+
+
+def test_streaming_stop_during_handshake_closes_socket_when_handshake_returns(
+    monkeypatch,
+):
+    handshaking = threading.Event()
+    finish_handshake = threading.Event()
+    client_socket, peer_socket = socket.socketpair()
+    with client_socket, peer_socket:
+
+        def connect(transport, _url, **_kwargs):
+            transport.sock = client_socket
+            handshaking.set()
+            if not finish_handshake.wait(5.0):
+                raise TimeoutError("test did not release the handshake")
+            transport.connected = True
+
+        monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+        broadcaster = NoticeBroadcater()
+        status = DataUpdateStatusProviderImpl(InMemoryDataStorage())
+        streaming = Streaming(
+            Config(
+                FAKE_ENV_SECRET,
+                FAKE_URL,
+                "ws://fake",
+                websocket=WebSocketConfig(timeout=0.1),
+            ),
+            broadcaster,
+            status,
+            threading.Event(),
+        )
+        observed_states = []
+        status.add_listener(lambda state: observed_states.append(state.state_type))
+        streaming.start()
+        try:
+            assert handshaking.wait(2.0)
+            streaming.stop()
+            finish_handshake.set()
+            streaming.join(2.0)
+            assert not streaming.is_alive()
+            assert client_socket.fileno() == -1
+            peer_socket.settimeout(1.0)
+            assert peer_socket.recv(1) == b""
+            assert observed_states == [StateType.OFF]
+        finally:
+            finish_handshake.set()
+            streaming.stop()
+            broadcaster.stop()
 
 
 def test_default_config_objects_are_not_shared():
@@ -400,8 +611,6 @@ def test_streaming_constructor_failures_use_backoff(monkeypatch):
 
 
 def test_streaming_restores_websocket_global_timeout_after_open(monkeypatch):
-    import websocket
-
     opened = threading.Event()
     original_timeout = websocket.getdefaulttimeout()
 
@@ -478,6 +687,8 @@ def test_streaming_does_not_block_on_another_clients_timeout_lock(monkeypatch):
 
 
 class _RecordingWebSocketApp:
+    sock = None
+
     def __init__(self):
         self.close_statuses = []
 
