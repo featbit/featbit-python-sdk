@@ -305,9 +305,15 @@ retry the commit.
 
 Set the release version with `uv version <version>`, which updates
 `pyproject.toml` and `uv.lock`. Update `release/description.md` with the release
-notes. After a push to `main` or `master`, GitHub Actions builds and checks the
-distributions. A required reviewer must approve the `py-production` deployment
-in Actions before the workflow creates the GitHub Release and publishes to PyPI.
+notes. After merging the release changes into `master`, trigger the release workflow:
+
+```bash
+gh workflow run release.yaml --ref master
+```
+
+GitHub Actions builds and checks the distributions. A required reviewer must
+approve the `py-production` deployment before the workflow creates the GitHub
+Release and publishes to PyPI.
 
 ## Getting support
 
