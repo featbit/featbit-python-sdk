@@ -14,8 +14,8 @@ Pull requests run CI automatically. Merging to `master` does not publish a packa
 
 The workflow serializes releases and rejects existing Git tags, GitHub releases,
 or PyPI versions. Lookup errors other than HTTP 404 stop the run. The workflow
-builds and verifies distributions before approval and checks the version again
-before creating a release tag at the selected commit and publishing to PyPI.
+builds and verifies distributions before approval and checks the version after
+approval, before creating a release tag at the selected commit and publishing to PyPI.
 
 If a run partially publishes, inspect both destinations before deciding how to
-recover. The existing-version checks block reruns for a version that already exists.
+recover. The existing-version check blocks reruns for a version that already exists.

@@ -28,10 +28,6 @@ jobs:
         run: |
           version="$(uv version --short)"
           printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Reject existing release versions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check_release_version.py "${{ steps.version.outputs.value }}"
       - name: Build package
         run: uv build
       - name: Check package metadata
@@ -75,7 +71,7 @@ jobs:
         with:
           name: python-distributions
           path: dist
-      - name: Recheck release version after approval
+      - name: Check release version after approval
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/check_release_version.py "${{ needs.build.outputs.version }}"
